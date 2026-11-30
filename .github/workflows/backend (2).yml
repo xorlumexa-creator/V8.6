@@ -1,0 +1,186 @@
+name: lumexa-backend
+
+# Runs the whole Lumexa compute stack inside one GitHub Actions runner:
+#   CalculiX solver service (analysis_service, :8000)   CFD service (cfd_service, :8002) with OpenFOAM + SU2 + preCICE coupling   FastAPI backend (main.py, :8001)
+# and exposes the backend through a Cloudflare quick tunnel. The URL is registered in Supabase (public.lumexa_register_backend),
+# where the app and the pg_cron job runner (lumexa_runner.tick) look it up. The stack must pass its known-answer self-tests
+# BEFORE the URL is registered. A run lasts ~5h40m, then starts its own replacement.
+#
+# Repo layout expected at the root: main.py, requirements.txt, test_plan.py, analysis_service/ (with pressure_load.py and the
+# CFD-aware app.py), cfd_service/, cfd_refine.py, apply_hook.py.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"   # safety net if the self-restart ever fails
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  serve:
+    runs-on: ubuntu-24.04          # pinned: the OpenFOAM v1912 package and CalculiX 2.21 come from this release's archive
+    timeout-minutes: 355
+    env:
+      # --- backend (main.py) ---
+      AI_PROVIDER: nvidia
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      SIMSCALE_API_KEY: ${{ secrets.SIMSCALE_API_KEY }}
+      SIMSCALE_TEMPLATE_PROJECT_ID: ${{ secrets.SIMSCALE_TEMPLATE_PROJECT_ID }}
+      SIMSCALE_TEMPLATE_SIMULATION_ID: ${{ secrets.SIMSCALE_TEMPLATE_SIMULATION_ID }}
+      SIMSCALE_TEMPLATE_MESH_OPERATION_ID: ${{ secrets.SIMSCALE_TEMPLATE_MESH_OPERATION_ID }}
+      ALLOWED_ORIGINS: ${{ secrets.ALLOWED_ORIGINS }}
+      KB_ENABLED: "1"
+      KB_EMBEDDINGS: "0"
+      MALLOC_ARENA_MAX: "2"
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      PYTHONUNBUFFERED: "1"
+      # --- CalculiX wiring: the Supabase tick() only submits classic jobs when GET /ccx-health answers 200 ---
+      FEA_SOLVER: ${{ vars.FEA_SOLVER || 'calculix' }}
+      CCX_SERVICE_URL: http://127.0.0.1:8000
+      CCX_API_KEY: ${{ secrets.CCX_API_KEY }}
+      # --- CFD wiring: CFD jobs are submitted only when GET /cfd-health answers 200 ---
+      CFD_SERVICE_URL: http://127.0.0.1:8002
+      CFD_API_KEY: ${{ secrets.CFD_API_KEY }}
+      CFD_BUDGET_S: "1500"
+      CFD_TIMEOUT_S: "1700"
+      CFD_DEFAULT_PROCS: ${{ vars.CFD_DEFAULT_PROCS || '2' }}
+      SU2_BIN: /opt/su2/bin/SU2_CFD
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: System packages (CalculiX, OpenFOAM, MPI, GL libraries)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            calculix-ccx openfoam openmpi-bin libprecice3 pkg-config build-essential python3-dev \
+            libgl1 libglu1-mesa libxrender1 libxext6 libsm6 libice6 libx11-6 libxi6 \
+            libxrandr2 libxfixes3 libxcursor1 libxinerama1 libfontconfig1 libxft2 \
+            libxt6 libxkbcommon0 libdbus-1-3 libxcb1 libgomp1 libegl1 libosmesa6
+          ccx -v 2>&1 | head -3 || true
+          test -f /usr/share/openfoam/etc/bashrc && echo "OpenFOAM env file found"
+
+      - name: Prepare SU2 directory
+        run: sudo mkdir -p /opt/su2 && sudo chown "$USER" /opt/su2
+
+      - name: Cache SU2
+        id: su2cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/su2
+          key: su2-8.6.0-linux64-mpi
+
+      - name: SU2 8.6.0 (aerodynamics solver)
+        run: |
+          if [ ! -x /opt/su2/bin/SU2_CFD ]; then
+            curl -fsSL -o /tmp/su2.zip https://github.com/su2code/SU2/releases/download/v8.6.0/SU2_v8.6.0_linux64-mpi.zip
+            unzip -q /tmp/su2.zip -d /opt/su2
+          fi
+          chmod +x /opt/su2/bin/SU2_* 2>/dev/null || true
+          ls /opt/su2/bin/SU2_CFD
+
+      - name: Python dependencies (backend, solver and CFD service use separate envs)
+        run: |
+          pip install -r requirements.txt scipy
+          python -m venv "$HOME/venv-ccx"
+          "$HOME/venv-ccx/bin/pip" install -r analysis_service/requirements.txt
+          pip install -r cfd_service/requirements.txt
+
+      - name: pyprecice (two-way coupling; optional)
+        continue-on-error: true      # if this fails only /fsi-run answers 501; everything else keeps working
+        run: |
+          # built from source against the headers of the apt libprecice3; the version must match the library
+          pip install "pyprecice==$(pkg-config --modversion libprecice)"
+          python -c "import precice; print('pyprecice', precice.__version__)"
+
+      - name: Enable the CFD endpoints in main.py (idempotent)
+        run: python apply_hook.py main.py
+
+      - name: Start CalculiX solver service (8000)
+        working-directory: analysis_service
+        env:
+          CCX_THREADS: "4"
+          MAX_NODES: "30000"
+          FEM_STRAIGHT_MIDSIDE: "1"
+        run: |
+          nohup "$HOME/venv-ccx/bin/uvicorn" app:app --host 127.0.0.1 --port 8000 > "$GITHUB_WORKSPACE/solver.log" 2>&1 &
+          for i in $(seq 1 40); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/health)" = 200 ] && echo "solver up" && exit 0
+            sleep 3
+          done
+          echo "solver did not start"; tail -50 "$GITHUB_WORKSPACE/solver.log"; exit 1
+
+      - name: Start CFD service (8002)
+        working-directory: cfd_service
+        run: |
+          nohup python -m uvicorn app:app --host 127.0.0.1 --port 8002 > "$GITHUB_WORKSPACE/cfd.log" 2>&1 &
+          for i in $(seq 1 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8002/health)" = 200 ] && break
+            sleep 2
+          done
+          curl -s localhost:8002/health | python -c "import sys,json; d=json.load(sys.stdin); print('openfoam', d.get('openfoam'), '| solvers', d.get('solvers'), '| precice ready', (d.get('precice') or {}).get('ready'), '| ok', d.get('ok'), '| procs', d.get('default_procs'), '/', d.get('max_procs'))"
+          curl -s localhost:8002/health | python -c "import sys,json; sys.exit(0 if json.load(sys.stdin).get('ok') else 1)" || { tail -40 "$GITHUB_WORKSPACE/cfd.log"; exit 1; }
+
+      - name: Start backend (8001)
+        run: |
+          nohup uvicorn main:app --host 127.0.0.1 --port 8001 --workers 1 > backend.log 2>&1 &
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8001/)" = 200 ] && break
+            sleep 3
+          done
+          [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8001/)" = 200 ] || { echo "backend did not start"; tail -50 backend.log; exit 1; }
+          grep -i "CFD endpoints not loaded" backend.log && { echo "CFD module failed to load"; exit 1; } || true
+          # the exact checks the Supabase job runner makes before it submits a job
+          for path in ccx-health cfd-health; do
+            code=$(curl -s -o health.json -w '%{http_code}' localhost:8001/$path)
+            echo "/$path -> $code"; head -c 400 health.json; echo
+            [ "$code" = 200 ] || { tail -50 backend.log; exit 1; }
+          done
+
+      - name: Known-answer self-tests (the URL is registered only if all pass)
+        run: |
+          check() { python -c "import sys,json; d=json.load(sys.stdin); print('$1:', {k: d.get(k) for k in ('ok','ratio','pressure_drop_ratio','wall_shear_ratio','load_transfer','cp_max','cp_min')}); sys.exit(0 if d.get('ok') else 1)"; }
+          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest          | check "CalculiX cantilever vs beam theory"
+          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest-cfd-load | check "CFD-load transfer vs beam theory"
+          curl -s -m 300 -H "x-api-key: $CFD_API_KEY" localhost:8002/selftest          | check "OpenFOAM channel vs Poiseuille"
+          curl -s -m 900 -H "x-api-key: $CFD_API_KEY" localhost:8002/su2-selftest      | check "SU2 sphere vs potential flow"
+          curl -s -m 30 localhost:8002/fsi-status | python -c "import sys,json; d=json.load(sys.stdin); print('two-way coupling (preCICE), optional:', 'ready' if d.get('ready') else 'NOT available - /fsi-run will answer 501 (missing: ' + str(d.get('missing')) + ')')"
+
+      - name: Start tunnel and register URL in Supabase
+        env:
+          SB: ${{ secrets.SB }}
+          ANON: ${{ secrets.ANON }}
+          REG: ${{ secrets.REG }}
+        run: |
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url http://localhost:8001 > tunnel.log 2>&1 &
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -a -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log | tail -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          [ -z "$URL" ] && { echo "no tunnel URL"; cat tunnel.log; exit 1; }
+          echo "::add-mask::$URL"   # keep the address out of the logs (matters on a public repo)
+          resp=$(curl -s -X POST "$SB/rest/v1/rpc/lumexa_register_backend" \
+            -H "apikey: $ANON" -H "Authorization: Bearer $ANON" \
+            -H "Content-Type: application/json" \
+            -d "{\"p_url\":\"$URL\",\"p_secret\":\"$REG\"}")
+          echo "register -> $resp"
+          echo "$resp" | grep -q "$URL" || { echo "registration failed"; exit 1; }
+
+      - name: Keep alive, then start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 20400   # 5h40m
+          gh workflow run backend.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          sleep 600     # overlap so the new run can register its URL first
