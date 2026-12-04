@@ -12256,3 +12256,16 @@ try:
         max_jobs=MAX_CONCURRENT_JOBS, job_id_var=_JOB_ID, progress=_job_progress, ccx_timeout=CCX_TIMEOUT_S))
 except Exception as _e:          # never take the whole backend down because of the optional CFD module
     print("CFD endpoints not loaded:", repr(_e))
+
+
+# --- Lumexa design chat endpoints (design_chat.py) ---
+try:
+    import design_chat as _design_chat
+    _design_chat.install(app, dict(
+        JOB_STORE=JOB_STORE, execute=execute_cad_script_safely, write_step=_b3d_write_step, write_stl=_b3d_write_stl,
+        ccx_call=_ccx_call, multipart=_multipart, MATERIALS=MATERIALS, TP=TP, sanitize=_sanitize_response,
+        max_jobs=MAX_CONCURRENT_JOBS, job_id_var=_JOB_ID, progress=_job_progress, ccx_timeout=CCX_TIMEOUT_S,
+        llm_script=gemini_generate_script, llm_text=_llm_text, mesh=mesh_from_cad_object, analysis_fn=run_analysis_v8,
+        quality=evaluate_design_quality, rename=_rename_result_var))
+except Exception as _e:
+    print("design chat endpoints not loaded:", repr(_e))
