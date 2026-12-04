@@ -7,7 +7,7 @@ name: lumexa-backend
 # BEFORE the URL is registered. A run lasts ~5h40m, then starts its own replacement.
 #
 # Repo layout expected at the root: main.py, requirements.txt, test_plan.py, analysis_service/ (with pressure_load.py and the
-# CFD-aware app.py), cfd_service/, cfd_refine.py, apply_hook.py.
+# CFD-aware app.py), cfd_service/, cfd_refine.py, zones.py, design_region.py, design_chat.py, apply_hook.py.
 
 on:
   workflow_dispatch:
@@ -151,6 +151,7 @@ jobs:
           curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest-cfd-load | check "CFD-load transfer vs beam theory"
           curl -s -m 300 -H "x-api-key: $CFD_API_KEY" localhost:8002/selftest          | check "OpenFOAM channel vs Poiseuille"
           curl -s -m 900 -H "x-api-key: $CFD_API_KEY" localhost:8002/su2-selftest      | check "SU2 sphere vs potential flow"
+          curl -s -m 180 localhost:8001/design-chat-selftest                           | check "Design chat: an edit in a drawn region stays local"
           curl -s -m 30 localhost:8002/fsi-status | python -c "import sys,json; d=json.load(sys.stdin); print('two-way coupling (preCICE), optional:', 'ready' if d.get('ready') else 'NOT available - /fsi-run will answer 501 (missing: ' + str(d.get('missing')) + ')')"
 
       - name: Start tunnel and register URL in Supabase
