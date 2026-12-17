@@ -1,0 +1,16 @@
+# Coupling-layer solvers: preCICE (two-way coupling engine + python bindings) and PyChrono (multibody).
+# Kept apart from analysis_service/environment.yml on purpose: conda-forge's code-aster pins an older boost/numpy than preCICE needs,
+# so the two cannot share one environment.  They talk over HTTP (Code_Aster behind the analysis service) and over JSON-lines
+# (coupling.RemoteParticipant), so they do not have to.
+# Used by .github/workflows/backend.yml; locally:  micromamba create -n lumexa-coupling -f environment-coupling.yml
+name: lumexa-coupling
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - precice
+  - pyprecice
+  - pychrono
+  - numpy
+  - scipy
+  - requests
