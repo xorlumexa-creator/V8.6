@@ -1,0 +1,17 @@
+# One conda environment for the whole solver service: Code_Aster (the FEM solver) + gmsh (meshing) + the web service.
+# Used by analysis_service/Dockerfile and by .github/workflows/backend.yml.   conda env create -f analysis_service/environment.yml
+# code-aster comes from conda-forge as a sequential (nompi) build with MUMPS; its python (3.12) and numpy are pinned by the package.
+name: lumexa-aster
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - code-aster=18.1.17=py312_nompi*
+  - python-gmsh
+  - meshio          # reads Elmer's VTU results (coupling/adapters/elmer.py, experimental)
+  - numpy
+  - scipy
+  - fastapi
+  - uvicorn
+  - python-multipart
+  - httpx

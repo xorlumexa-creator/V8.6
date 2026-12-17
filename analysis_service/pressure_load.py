@@ -1,4 +1,4 @@
-"""Maps a CFD wall-traction field onto the FE surface mesh as nodal forces (CalculiX *CLOAD).
+"""Maps a CFD wall-traction field onto the FE surface mesh as nodal forces (Code_Aster *CLOAD).
 
 Input  : the surface payload returned by the CFD service: one row per CFD wall face with
          [cx, cy, cz (mm), area (mm2), tx, ty, tz (MPa, force the fluid exerts on the part per unit area: pressure + shear), p (Pa)].
