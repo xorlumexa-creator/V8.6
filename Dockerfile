@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
 # Generation service: LLM (Nemotron via NVIDIA NIM) + build123d script execution +
-# STEP/STL export + SimScale cloud FEA client. No Gmsh/CalculiX here — that stays in the
+# STEP/STL export + SimScale cloud FEA client. No Gmsh/Code_Aster here — that stays in the
 # optional separate analysis service (ANALYSIS_SERVICE_URL).
 #
 # build123d uses the same OpenCASCADE binding (cadquery-ocp / "OCP") CadQuery did, which
@@ -47,14 +47,18 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
-# Copy EVERY top-level module. main.py imports aero_design, cog_balance, crank_design, drone_frame, flight_check,
-# capacity, skin_check and design_graph from sibling files; the old line copied only main/test_plan/assembly, so on
-# this image those imports failed silently and the balance / aero / flight / skin endpoints all answered 503.
-# tests/test_install_modules.py fails if main.py ever imports a file this line would not copy.
+# Copy the WHOLE backend: every top-level module (main.py and its siblings) plus the `loge` and `coupling` packages.
+# main.py imports aero_design, cog_balance, crank_design, drone_frame, flight_check, capacity, skin_check, design_graph,
+# cfd_refine, design_chat (-> design_region, zones) and loge from sibling files; a COPY line that listed files one by one
+# once left those imports failing silently, so the balance / aero / flight / skin endpoints all answered 503.
+# tests/test_install_modules.py fails if main.py ever imports a module this line would not copy.
 COPY *.py ./
+COPY loge/ ./loge/
+COPY coupling/ ./coupling/
 
-# Build-time guard: fail the BUILD (not the first request) if any design module cannot be imported.
-RUN python -c "import test_plan, assembly, cog_balance, aero_design, crank_design, drone_frame, flight_check, capacity, skin_check, design_graph; print('all design modules import OK')"
+# Build-time guard: fail the BUILD (not the first request) if any backend module cannot be imported.
+# `loge.api` pulls in the whole organic engine (manifold3d, scikit-image, trimesh, networkx).
+RUN python -c "import test_plan, assembly, cog_balance, aero_design, crank_design, drone_frame, flight_check, capacity, skin_check, design_graph, cfd_refine, design_chat, design_region, zones, macro_verify, mcp_server, coupling, coupling.api, loge.api, brand; print('all backend modules import OK')"
 
 # One worker on purpose: background jobs (JOB_STORE) and the SimScale lock live in process memory.
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

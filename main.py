@@ -8,9 +8,9 @@
 ║  Wall thickness:   dual-pass surface sampling (ray-cast thickness probe)     ║
 ║  Hole detection:   multi-axis RANSAC                                         ║
 ║  Sharp corners:    Peterson-Neuber stress concentration                      ║
-║  FEA (CalculiX):   real solver run, S3 shell elements on the surface mesh    ║
+║  FEA (Code_Aster):   real solver run, S3 shell elements on the surface mesh    ║
 ║                     (when ccx is available) — best for thin-walled parts     ║
-║  FEA (fallback):   multi-section analytical (no CalculiX available)         ║
+║  FEA (fallback):   multi-section analytical (no Code_Aster available)         ║
 ║  Fatigue:          full Marin 6-factor + Goodman/Gerber                      ║
 ║  Fracture:         Paris Law + failure assessment diagram                    ║
 ║  Thermal:          gradient field + Coffin-Manson                            ║
@@ -22,7 +22,7 @@
 ║  benchmark problems yet. Run those before making accuracy claims to users.   ║
 ║                                                                              ║
 ║  NEW IN v8.0:                                                                ║
-║  + CalculiX real FEM (tetrahedral elements)                                  ║
+║  + Code_Aster real FEM (tetrahedral elements)                                  ║
 ║  + Gmsh mesh generation                                                      ║
 ║  + Topology optimization (SIMP)                                              ║
 ║  + Composite material analysis (CLT)                                         ║
@@ -37,7 +37,7 @@
 
 # v8.24: CAD kernel is now build123d (CadQuery removed). Every generated design is analysed
 # by SimScale (cloud FEA, when configured); a failed analysis is fed back to the LLM (Nemotron
-# via NVIDIA NIM, AI_PROVIDER=nvidia) as structured refinement feedback. CalculiX service and the
+# via NVIDIA NIM, AI_PROVIDER=nvidia) as structured refinement feedback. Code_Aster service and the
 # analytical model remain as automatic fallbacks.
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Form, BackgroundTasks, Request
@@ -365,7 +365,7 @@ def sf(v, d=0.0):
 # serialize access to it.
 # ═══════════════════════════════════════════════════════════════════
 # FEM now runs in a SEPARATE service (analysis_service.py) — split out to
-# isolate the heaviest computation (Gmsh volume meshing + CalculiX solid-tet
+# isolate the heaviest computation (Gmsh volume meshing + Code_Aster solid-tet
 # solving) from this process's memory footprint. Confirmed necessary via a
 # real OOM crash on Render free tier: a Termux curl test showed the
 # connection dying mid-request (0 bytes received), immediately followed by
@@ -445,7 +445,7 @@ def run_calculix_fem(mesh, mat_key, force_n=1000, force_dir="z"):
         if not fem_result:
             return None, {"attempted": True, "reason": "analysis service returned a null/empty "
                            "fem_result (HTTP call succeeded — the failure is inside that service, "
-                           "e.g. Gmsh meshing or the CalculiX solve itself)",
+                           "e.g. Gmsh meshing or the Code_Aster solve itself)",
                            "service_error_field": data.get("note"),
                            "service_stage_diagnostic": data.get("diagnostic"),
                            "mesh_repair": data.get("mesh_repair"),
@@ -473,7 +473,7 @@ def run_calculix_fem(mesh, mat_key, force_n=1000, force_dir="z"):
 # location / tip deflection come back as the `fea` dict that the rest of this
 # file already consumes (health score, quality gate, refinement feedback,
 # engineering-agent diagnosis). If SimScale is not configured, or any stage
-# fails, run_analysis_v8 falls back to the CalculiX analysis service and then to
+# fails, run_analysis_v8 falls back to the Code_Aster analysis service and then to
 # the analytical model — and says so in result["simscale_diagnostic"].
 #
 # HOW THE SIMULATION IS DEFINED — "template simulation" approach
@@ -5751,10 +5751,10 @@ def build_gemini_context_v8(filename,part_name,mat,exts,vol,is_wt,
                              wt_,holes,sharp,rules,fea,fat,frac,
                              therm,cr,cont,topo,hs,T_op,proj,ctx):
     vm=fea["stress"]["von_mises_mpa"]
-    calc_used=fea.get("method","") in ("calculix_solid_tet_fem","calculix_shell_fem")
+    calc_used=_is_fem_service_method(fea.get("method",""))
     return f"""╔═══════════════════════════════════════════════════════╗
 ║   LUMEXA v8.0 ENTERPRISE ENGINEERING REPORT           ║
-║   FEA Method: {"SimScale cloud FEM" if fea.get("method")=="simscale_static_fem" else "CalculiX Real FEM (Gmsh-meshed)" if calc_used else "Multi-Section Analytical (unbenchmarked estimate)"}  ║
+║   FEA Method: {"SimScale cloud FEM" if fea.get("method")=="simscale_static_fem" else "Code_Aster Real FEM (Gmsh-meshed)" if calc_used else "Multi-Section Analytical (unbenchmarked estimate)"}  ║
 ╚═══════════════════════════════════════════════════════╝
 
 PART: {part_name or filename} | Context: {ctx.get('key')} | Material: {mat['name']}
@@ -6112,7 +6112,7 @@ def _repair_watertight_mesh(mesh):
     tessellated patches — most visibly at fillet-to-flat-face boundaries. This
     is a known tessellation artifact, not necessarily a real defect in the
     underlying B-rep solid (mesh_from_cad_object's own tolerance-tightening fix
-    above notes the same class of artifact causing Gmsh/CalculiX meshing
+    above notes the same class of artifact causing Gmsh/Code_Aster meshing
     failures downstream). trimesh.load()'s default vertex-merge tolerance is
     often too tight to close these seams on its own.
 
@@ -6448,7 +6448,7 @@ async def run_analysis_v8(mesh, filename, part_name, mat_key,
     holes=detect_holes_v8(mesh)
     sharp=detect_sharp_v8(mesh,mat_key)
 
-    # FEA priority: SimScale cloud FEM (needs the CAD solid `cad_obj`) -> CalculiX
+    # FEA priority: SimScale cloud FEM (needs the CAD solid `cad_obj`) -> Code_Aster
     # analysis service -> analytical model. Whatever ran is reported in fea["method"];
     # SimScale's own success/failure detail is in result["simscale_diagnostic"].
     fea=None;simscale_diag=None;calculix_diag=None
@@ -6478,7 +6478,7 @@ async def run_analysis_v8(mesh, filename, part_name, mat_key,
 
     tp_results=None
     if test_plan is not None and cad_obj is not None:
-        tp_results=await run_plan_tests(cad_obj,test_plan,ctx["min_sf"])
+        tp_results=await run_plan_tests(cad_obj,test_plan,ctx["min_sf"],default_material=mat_key)   # tests without their own "material" use the part's material
         _apply_plan_to_fea(fea,tp_results)
     vm=fea["stress"]["von_mises_mpa"]
     fat=full_marin_fatigue(mat_key,max(vm,1.0),surface=surface_finish,
@@ -6520,7 +6520,8 @@ async def run_analysis_v8(mesh, filename, part_name, mat_key,
         # analysis service never returns (it returns "calculix_solid_tet_fem" or
         # "calculix_shell_fem") — so this flag reported False on every single
         # request regardless of whether real FEM actually ran. Confirmed live.
-        "calculix_used":fea.get("method","") in ("calculix_solid_tet_fem","calculix_shell_fem"),
+        "calculix_used":_is_fem_service_method(fea.get("method","")),   # legacy key name kept for the frontend: true for any real-FEM solver
+        "aster_used":_is_fem_service_method(fea.get("method","")),
         "simscale_used":fea.get("method","")=="simscale_static_fem",
         "simscale_diagnostic":simscale_diag,
         "test_plan_results":tp_results,
@@ -6771,7 +6772,7 @@ async def mesh_from_cad_object(obj):
     not scaled to the size of the feature being tessellated, so a 1.5-2mm fillet gets
     the same coarse triangulation budget as a 200mm flat face — a plausible real
     contributor to sliver triangles behind Gmsh "invalid exterior boundary mesh" and
-    CalculiX "nonpositive jacobian" failures. tolerance=0.01mm / angular 0.05rad keeps
+    Code_Aster "nonpositive jacobian" failures. tolerance=0.01mm / angular 0.05rad keeps
     small features well resolved.
     """
     with tempfile.NamedTemporaryFile(suffix=".stl", delete=False) as t:
@@ -6805,9 +6806,9 @@ def home():
     # page report solid-tet FEM as unavailable even when it's working fine
     # via the remote service).
     fea_label = (
-        "SimScale cloud FEM (primary; falls back to CalculiX service / analytical)"
+        "SimScale cloud FEM (primary; falls back to Code_Aster service / analytical)"
         if (SIMSCALE_ENABLED and SIMSCALE_TEMPLATE_SIMULATION_ID) else
-        "real solid tetrahedral FEM (C3D4, Gmsh-meshed + CalculiX) — via separate "
+        "real solid tetrahedral FEM (C3D4, Gmsh-meshed + Code_Aster) — via separate "
         "analysis service" if ANALYSIS_SERVICE_URL
         else "multi-section analytical (ANALYSIS_SERVICE_URL not configured on "
              "this deployment — set it to enable real FEM)"
@@ -6853,7 +6854,7 @@ def home():
             "CAD kernel switched from CadQuery to build123d (algebra-mode scripts, new sandbox, "
             "new LLM prompts). make_tapered_beam / make_bent_bracket / all gen_* parametric parts ported.",
             "SimScale cloud FEA is the primary analyzer when SIMSCALE_* env vars are set; any failure "
-            "falls back to CalculiX / analytical and is reported in result.simscale_diagnostic. "
+            "falls back to Code_Aster / analytical and is reported in result.simscale_diagnostic. "
             "If SimScale itself rejects the geometry, that failure is fed to the LLM as refinement feedback.",
             "Deterministic hole/bore verification for build123d ('# FEATURE: hole dia=6 count=4' comments "
             "checked against the finished B-rep; failures become a 'missing_features' refinement round BEFORE "
@@ -6920,7 +6921,7 @@ def home():
         ],
         "new_in_v8_2":[
             "Solid tetrahedral FEM: parts are now Gmsh-volume-meshed into real C3D4 "
-            "elements and solved with CalculiX, not approximated as a shell — falls "
+            "elements and solved with Code_Aster, not approximated as a shell — falls "
             "back to shell FEM automatically if tet-meshing fails on a given part",
             "AST-based sandboxing for AI-generated CadQuery scripts (replaces a "
             "substring blocklist) — blocks import-based and reflection-based "
@@ -6940,7 +6941,7 @@ def home():
             "Vision (image-to-params) also routed through Lovable AI Gateway",
         ],
         "new_in_v8":[
-            "CalculiX real FEM — see ai_provider/methodology_map above for current "
+            "Code_Aster real FEM — see ai_provider/methodology_map above for current "
             "solver/element-type honesty; do not treat this as a fixed accuracy %",
             "SIMP topology optimization",
             "Classical Laminate Theory composites",
@@ -6965,7 +6966,7 @@ def home():
             "POST /edit-design-region  ★ boundary-box AI edit with guaranteed-unchanged rest",
             "POST /analyze-composite","POST /analyze-rainflow",
             "POST /compare-designs","POST /image-to-params",
-            "POST /analyze-part-deep (background CalculiX)",
+            "POST /analyze-part-deep (background Code_Aster)",
             "POST /export-drawing-dxf  ★ 2D manufacturing drawing export",
             "GET  /job/{job_id}",
         ],
@@ -7007,7 +7008,7 @@ async def analyze_part(
     part_name:Optional[str]=Form(None),
     project_description:Optional[str]=Form(None),
 ):
-    """Full v8.0 analysis. CalculiX FEM if available, analytical fallback."""
+    """Full v8.0 analysis. Code_Aster FEM if available, analytical fallback."""
     contents=await file.read();fn=file.filename or "part.stl"
     with tempfile.NamedTemporaryFile(suffix="."+fn.split(".")[-1].lower(),delete=False) as t:
         t.write(contents);tmp=t.name
@@ -7030,7 +7031,7 @@ async def analyze_part_deep(
     project_description:Optional[str]=Form(None),
 ):
     """
-    Background analysis with full CalculiX + topology optimization.
+    Background analysis with full Code_Aster + topology optimization.
     Returns job_id immediately. Poll /job/{job_id} for results.
     Use this for complex parts where 5-10 minute analysis is acceptable.
     """
@@ -7056,7 +7057,7 @@ async def analyze_part_deep(
     background_tasks.add_task(run_job)
     return {"job_id":job_id,"status":"running",
             "message":"Analysis started. Poll /job/{job_id} for results.",
-            "estimated_time":"2-8 minutes with CalculiX, 30s without"}
+            "estimated_time":"2-8 minutes with Code_Aster, 30s without"}
 
 import gc as _gc
 import resource as _resource
@@ -8393,11 +8394,20 @@ async def simscale_selftest(force_n:float=100.0, material:str=""):
     return out
 
 
-# ── CalculiX solver service (see analysis_service/): unlimited runs, no SimScale quota ─────────────────────────────
+# ── Code_Aster solver service (see analysis_service/): unlimited runs, no SimScale quota ─────────────────────────────
 CCX_SERVICE_URL = os.environ.get("CCX_SERVICE_URL", "").strip().rstrip("/")
 CCX_API_KEY = os.environ.get("CCX_API_KEY", "").strip()
 CCX_TIMEOUT_S = float(os.environ.get("CCX_TIMEOUT_S", "900"))
-FEA_SOLVER = os.environ.get("FEA_SOLVER", "auto").strip().lower()     # auto | calculix | simscale
+FEA_SOLVER = os.environ.get("FEA_SOLVER", "auto").strip().lower()     # auto | aster | simscale   ("calculix" is the old name of "aster")
+if FEA_SOLVER in ("calculix", "code_aster", "code-aster"):
+    FEA_SOLVER = "aster"
+
+
+def _is_fem_service_method(method):
+    """True when `method` names a real FEM run: the Code_Aster service (aster_*), or the old Code_Aster names kept for stored results."""
+    m = str(method or "")
+    return m.startswith(("aster_", "calculix_")) and m.endswith(("_fem", "_tet_fem")) or m in ("calculix_solid_tet_fem", "calculix_shell_fem")
+
 
 
 def _multipart(fields, files):
@@ -8419,8 +8429,8 @@ def _ccx_call(path, fields=None, files=None, timeout=60):
     data = None
     if fields is not None or files is not None:
         data, headers["Content-Type"] = _multipart(fields or {}, files or {})
-    req = urllib.request.Request(CCX_SERVICE_URL + path, data=data, headers=headers)
     try:
+        req = urllib.request.Request(CCX_SERVICE_URL + path, data=data, headers=headers)     # inside the try: an unset CCX_SERVICE_URL is "unreachable", not a 500
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
@@ -8437,7 +8447,7 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
     """Blocking. Same contract as run_simscale_fem(load_case=...): returns (fem_or_None, diag), never raises."""
     import shutil
     t0 = time.time()
-    diag = {"attempted": True, "solver": "calculix", "stages": [], "reason": None}
+    diag = {"attempted": True, "solver": "code_aster", "stages": [], "reason": None}
 
     def mark(stage, **kw):
         diag["stages"].append({"stage": stage, "t_s": round(time.time() - t0, 1), **kw})
@@ -8511,7 +8521,7 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
             diag.update(reason=str(e), failed_stage="solve", design_related=False)
             return None, diag
         if not resp.get("ok"):
-            diag.update(reason=f"CalculiX service [{resp.get('stage')}]: {resp.get('reason')}",
+            diag.update(reason=f"Code_Aster service [{resp.get('stage')}]: {resp.get('reason')}",
                         failed_stage=resp.get("stage"), design_related=bool(resp.get("design_related")))
             return None, diag
         res = resp["result"]
@@ -8540,8 +8550,8 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
                  "n_nodes": z["n_nodes"], "n_total": z["n_total"]} if z else None)
         bc = res.get("bc_check") or {}
         fem = {
-            "method": f"calculix_{analysis}_fem", "solver": "calculix",
-            "note": (f"CalculiX linear-static FEM (10-node tets). Load case from test plan '{load_case['id']}': "
+            "method": f"aster_{analysis}_fem", "solver": "code_aster",
+            "note": (f"Code_Aster linear-static FEM (10-node tets). Load case from test plan '{load_case['id']}': "
                      f"{len(load_case['fixed_idx'])} fixed face(s), {len(load_case['loads'])} load(s). Peak stress at a "
                      "fixed/loaded face edge can include a local singularity -- judge by where the hotspot is, not "
                      "just its magnitude."),
@@ -8568,7 +8578,7 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
             fem["buckling_factors"] = bk.get("factors")
             if bk.get("mode1_peak_xyz_mm"):
                 fem["buckling_mode1_peak_mm"] = [round(float(c), 1) for c in bk["mode1_peak_xyz_mm"]]
-            fem["note"] = (f"CalculiX linear buckling (eigenvalue) analysis. Buckling factor = critical load / the load given "
+            fem["note"] = (f"Code_Aster linear buckling (eigenvalue) analysis. Buckling factor = critical load / the load given "
                            f"in plan '{load_case['id']}'. It ignores imperfections, plasticity and large deflections, so real "
                            "columns buckle EARLIER than this predicts: keep a margin (3+). The von Mises stress shown is "
                            "at the reference load only.")
@@ -8588,7 +8598,7 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
                 "artifact that grows with mesh refinement, so a restrained-heating FAIL there is conservative (a real "
                 "bolted or compliant mount would carry less)",
             ]
-            fem["note"] = ("CalculiX steady-state heat conduction + thermal stress (10-node tets), plus any mechanical loads of "
+            fem["note"] = ("Code_Aster steady-state heat conduction + thermal stress (10-node tets), plus any mechanical loads of "
                            f"plan '{load_case['id']}'. Safety factor = yield at the hotspot's temperature / peak von Mises.")
         if bc and not bc.get("ok"):
             fem["note"] += " WARNING: sanity check FAILED (" + str(bc.get("reason")) + ") -- do not trust these numbers."
@@ -8602,32 +8612,32 @@ def run_ccx_service_fem(cad_obj, mat_key, load_case, descs, min_sf=2.0):
 
 
 def run_plan_fem(cad_obj, case, default_min_sf, descs):
-    """Pick the solver for one test: CalculiX service first (unlimited), SimScale as the fallback when the service
-    is unreachable. FEA_SOLVER=calculix|simscale pins one of them."""
+    """Pick the solver for one test: Code_Aster service first (unlimited), SimScale as the fallback when the service
+    is unreachable. FEA_SOLVER=aster|simscale pins one of them."""
     min_sf = case["criteria"].get("min_safety_factor", default_min_sf)
     ccx_diag = None
-    if CCX_SERVICE_URL and FEA_SOLVER in ("auto", "calculix"):
+    if CCX_SERVICE_URL and FEA_SOLVER in ("auto", "aster"):
         fem, diag = run_ccx_service_fem(cad_obj, case["material"], case, descs, min_sf)
-        if fem is not None or diag.get("design_related") or FEA_SOLVER == "calculix":
+        if fem is not None or diag.get("design_related") or FEA_SOLVER == "aster":
             return fem, diag
         ccx_diag = diag
     if case.get("type", "static_stress") != "static_stress":
         return None, (ccx_diag or {"attempted": False, "solver": "none", "reason":
-                      f"{case.get('type')} analysis needs the CalculiX service (set CCX_SERVICE_URL); the SimScale path only "
+                      f"{case.get('type')} analysis needs the Code_Aster service (set CCX_SERVICE_URL); the SimScale path only "
                       "supports static_stress"})
     if SIMSCALE_ENABLED and FEA_SOLVER in ("auto", "simscale"):
         fem, diag = run_simscale_fem(cad_obj, case["material"], 0, "z", min_sf, case)
         diag["solver"] = "simscale"
         if fem is None and ccx_diag:
-            diag["reason"] = f"{diag.get('reason')} (the CalculiX service also failed: {ccx_diag.get('reason')})"
+            diag["reason"] = f"{diag.get('reason')} (the Code_Aster service also failed: {ccx_diag.get('reason')})"
         return fem, diag
     if ccx_diag:
         return None, ccx_diag
     return None, {"attempted": False, "solver": "none",
-                  "reason": "no FEA solver configured: set CCX_SERVICE_URL (CalculiX service) or SIMSCALE_API_KEY"}
+                  "reason": "no FEA solver configured: set CCX_SERVICE_URL (Code_Aster service) or SIMSCALE_API_KEY"}
 
 
-async def run_plan_tests(cad_obj, plan, default_min_sf=2.0, dry_run=False):
+async def run_plan_tests(cad_obj, plan, default_min_sf=2.0, dry_run=False, default_material=None):
     """Run an LLM-written test plan against a build123d solid. Faces are chosen geometrically from the plan;
     nothing (forces, directions, faces) is passed in by hand. dry_run only resolves the selectors."""
     try:
@@ -8638,7 +8648,7 @@ async def run_plan_tests(cad_obj, plan, default_min_sf=2.0, dry_run=False):
     results = []
     for test in plan["tests"]:
         try:
-            case = TP.build_load_case(test, descs, MATERIALS)
+            case = TP.build_load_case(test, descs, MATERIALS, default_material if default_material in MATERIALS else "aluminum_6061")
         except TP.PlanError as e:
             results.append({"test_id": str(test.get("id", "?")), "status": "PLAN_ERROR", "error": str(e)})
             continue
@@ -8727,7 +8737,7 @@ async def test_plan_selftest(force_n: float = 100.0, material: str = "", dry_run
 
 
 async def _plan_selftest_new_types(kind, mat_key, force_n, dry_run):
-    """The whole chain for the new test types with NO LLM: test plan -> face selectors -> adapter -> CalculiX service,
+    """The whole chain for the new test types with NO LLM: test plan -> face selectors -> adapter -> Code_Aster service,
     compared with closed-form answers. buckling: clamped-free 10x10x200 column vs Euler. thermal: 100x10x10 bar,
     100 C at the clamped end, 0 C at the free end, stress-free temperature 100 C -> exactly stress-free."""
     mat = MATERIALS[mat_key]
@@ -9415,11 +9425,14 @@ async def simscale_probe(simulation_id: str = "", run_id: str = ""):
 @app.get("/ccx-health")
 @_sanitize_response
 async def ccx_health():
-    """Is the CalculiX solver service reachable, and are gmsh + ccx installed there?"""
+    """Is the solver service reachable, and are gmsh + Code_Aster installed there? 503 when it is not usable (the job runner waits on 200)."""
     if not CCX_SERVICE_URL:
         raise HTTPException(503, "CCX_SERVICE_URL not set")
     try:
-        return await asyncio.to_thread(_ccx_call, "/health", None, None, 90)
+        h = await asyncio.to_thread(_ccx_call, "/health", None, None, 90)
+        if isinstance(h, dict) and h.get("ok") is False:
+            raise HTTPException(503, f"solver service reachable but not usable: {json.dumps(h)[:400]}")
+        return h
     except RuntimeError as e:
         raise HTTPException(502, str(e))
 
@@ -9427,7 +9440,7 @@ async def ccx_health():
 @app.get("/ccx-selftest")
 @_sanitize_response
 async def ccx_selftest(kind: str = "static"):
-    """Known-answer checks solved by the CalculiX service. kind=static: cantilever vs beam theory (deflection ratio ~1,
+    """Known-answer checks solved by the Code_Aster service. kind=static: cantilever vs beam theory (deflection ratio ~1,
     stress ~1-1.3); kind=buckling: clamped-free column vs Euler (ratio ~0.95-1.10); kind=thermal: bar with a temperature
     drop, free-end growth vs alpha*dT*L (ratio ~0.97-1.05)."""
     if not CCX_SERVICE_URL:
@@ -10499,7 +10512,7 @@ def _build_failure_region(result, state, crit, axis, pos_mm):
     object' — bbox, centroid, nearby features — instead of just a coarse
     near_base/near_tip label. Built entirely from data already computed
     elsewhere (state.params' known section geometry, plus zone data other
-    analysis functions already produced), not from a new CalculiX per-node
+    analysis functions already produced), not from a new Code_Aster per-node
     field readout or a new OCCT face-query capability — those are real,
     separately-scoped pieces of work, most valuable once geometry has more
     than two sections/features to disambiguate between. This is the honest,
@@ -10550,8 +10563,8 @@ def _build_failure_region(result, state, crit, axis, pos_mm):
         "centroid_mm": [0.0, 0.0, round(pos_mm, 2)],
         "nearby_features": nearby if nearby else ["no declared feature (hole/fillet) near this position"],
         "note": "bbox interpolated from this iteration's known base/tip section geometry, not a "
-                "per-node CalculiX field readout — precise for this parametric shape, but won't "
-                "generalize to arbitrary geometry without extending the CalculiX result parser "
+                "per-node Code_Aster field readout — precise for this parametric shape, but won't "
+                "generalize to arbitrary geometry without extending the Code_Aster result parser "
                 "to expose real per-node coordinates.",
     }
 
@@ -11606,7 +11619,7 @@ ENGINEERING_AGENT_TOOLS = [
          "description": {"type": "string"}, "reason": {"type": "string"}, "predicted_effect": {"type": "string"},
      }, "required": ["description", "reason"]}},
 
-    {"name": "run_fea", "description": "THE authoritative engineering check: full FEA (real CalculiX where "
+    {"name": "run_fea", "description": "THE authoritative engineering check: full FEA (real Code_Aster where "
         "configured, analytical fallback otherwise) plus fatigue and the rule engine, on the current meshed "
         "design. Consumes one iteration of your budget. Returns the same shape as diagnose_failure.",
      "parameters": {"type": "object", "properties": {
@@ -12269,3 +12282,40 @@ try:
         quality=evaluate_design_quality, rename=_rename_result_var))
 except Exception as _e:
     print("design chat endpoints not loaded:", repr(_e))
+
+
+# --- Lumexa organic geometry endpoints (loge/api.py) ---
+try:
+    import loge.api as _loge_api
+    _loge_api.install(app, dict(
+        JOB_STORE=JOB_STORE, MATERIALS=MATERIALS, sanitize=_sanitize_response, max_jobs=MAX_CONCURRENT_JOBS,
+        job_id_var=_JOB_ID, progress=_job_progress, multipart=_multipart, llm_text=_llm_text))
+except Exception as _e:          # the organic engine is optional: a missing geometry library must not stop the backend
+    print("organic geometry endpoints not loaded:", repr(_e))
+
+
+# --- Lumexa macro-part verification endpoints (macro_verify.py) ---
+try:
+    import macro_verify as _macro_verify
+    _macro_verify.install(app, dict(
+        JOB_STORE=JOB_STORE, sanitize=_sanitize_response, max_jobs=MAX_CONCURRENT_JOBS, job_id_var=_JOB_ID, progress=_job_progress,
+        run_user_script_analysis=run_user_script_analysis, parse_required_tests=parse_required_tests,
+        run_plan_tests=run_plan_tests, execute_cad_script=execute_cad_script_safely, materials=MATERIALS))
+except Exception as _e:          # optional module: never stop the backend from starting
+    print("macro verification endpoints not loaded:", repr(_e))
+
+
+# --- Lumexa solver coupling endpoints (coupling/api.py) ---
+try:
+    import coupling.api as _coupling_api
+    _coupling_api.install(app, dict())
+except Exception as _e:          # optional module: never stop the backend from starting
+    print("coupling endpoints not loaded:", repr(_e))
+
+
+# --- Lumexa MCP server for the Claude connector (mcp_server.py) ---
+try:
+    import mcp_server as _mcp_server
+    _mcp_server.install(app, dict(MATERIALS=MATERIALS))
+except Exception as _e:          # optional: needs the `mcp` package and MCP_API_KEY; never stop the backend from starting
+    print("MCP server not loaded:", repr(_e))

@@ -1,11 +1,11 @@
 """CFD + FEA refinement endpoints for the Lumexa backend (drop next to main.py, hooked in with apply_hook.py).
 
   POST /cfd-analyze-async   build123d script + flow + supports + criteria -> job_id   (poll the existing GET /job/{id})
-  GET  /cfd-health          state of the CFD service and of the CalculiX service (incl. CFD-load support)
+  GET  /cfd-health          state of the CFD service and of the Code_Aster solver service (incl. CFD-load support)
   GET  /cfd-selftest        runs the CFD service's known-answer test
 
 One job does:  script -> B-rep -> STL -> OpenFOAM (steady RANS) -> wall pressure + shear -> conservative transfer onto the
-FE mesh -> CalculiX static analysis -> ONE combined verdict (structure + fluid + coupling assessment) with concrete
+FE mesh -> Code_Aster static analysis -> ONE combined verdict (structure + fluid + coupling assessment) with concrete
 refinement hints for the agent. The result carries the fields the Supabase runner already reads
 (refinement.passed_quality_gate, analytical_fea.*, analysis_report_md, generated_stl_base64) plus `cfd` and `combined`.
 """
@@ -192,7 +192,7 @@ def report_md(name, flow_info, cfd_s, fem, sf, checks, coupling, warnings, hint_
          f"- Drag **{cfd_s['drag_n']:.4g} N** (pressure {cfd_s.get('drag_pressure_n', cfd_s['drag_n']):.4g}, friction {cfd_s.get('drag_viscous_n', 0.0):.4g}), Cd {cfd_s['Cd']:.3f}",
          f"- Lift {cfd_s['lift_n']:.4g} N, side {cfd_s['side_n']:.4g} N; Cp max {cfd_s['cp_max']:.2f} / min {cfd_s['cp_min']:.2f}",
          f"- Converged: {cfd_s.get('converged')} after {cfd_s.get('iterations')} iterations (drag change over the last write: {cfd_s.get('drag_change_last_write_pct')}%)",
-         "", "## Structure (CalculiX, loaded by the CFD wall pressure and shear)",
+         "", "## Structure (Code_Aster, loaded by the CFD wall pressure and shear)",
          f"- Material {mat_key}; max von Mises **{float(fem['vm_mpa']):.2f} MPa**; safety factor **{sf:.2f}**; max displacement {float(fem['disp_mm']):.4f} mm",
          "", "## Checks", "", "| check | value | rule | limit | result |", "|---|---|---|---|---|"]
     L += [f"| {c['name']} | {c['value']} | {c['rule']} | {c['limit']} | {'pass' if c['pass'] else 'FAIL'} |" for c in checks]
@@ -213,7 +213,7 @@ def analyze(ctx, p):
     mat_key = p.get("material") or "aluminum_6061"
     mat = MATERIALS.get(mat_key, MATERIALS["aluminum_6061"])
     t0 = time.time()
-    base = {"part_name": name, "fea_method": "cfd_coupled_calculix", "cfd_used": True, "calculix_used": True, "simscale_used": False,
+    base = {"part_name": name, "fea_method": "cfd_coupled_aster", "cfd_used": True, "calculix_used": True, "aster_used": True, "simscale_used": False,
             "lumexa_cfd_version": "1"}
 
     def fail(reason, design=True, **extra):
@@ -293,7 +293,7 @@ def analyze(ctx, p):
         raise RuntimeError(msg)
 
     if mode == "two_way":
-        progress(stage="two-way coupling: OpenFOAM <-> CalculiX (preCICE)")
+        progress(stage="two-way coupling: OpenFOAM <-> Code_Aster (preCICE)")
         solid = {"solver_url": os.environ.get("CCX_SERVICE_URL", "").rstrip("/"), "api_key": os.environ.get("CCX_API_KEY", ""), "base_case": base_case, "load_scale": load_scale}
         fsi_cfg = dict(p.get("fsi") or {})
         fsi_cfg.setdefault("timeout_s", max(300.0, CFD_TIMEOUT_S - 60))
@@ -334,18 +334,18 @@ def analyze(ctx, p):
         cfd = resp["result"]
         cfd_s, surface = cfd["summary"], cfd["surface"]
         timings = resp.get("timings") or {}
-        progress(stage="structural analysis (CalculiX)")
+        progress(stage="structural analysis (Code_Aster)")
         case = dict(base_case, cfd_load={"surface": surface, "scale": load_scale}, return_field=True)
         r2 = ctx["ccx_call"]("/solve", fields={}, files={"step": ("part.step", step_bytes), "case_file": ("case.json", json.dumps(case).encode())}, timeout=ctx["ccx_timeout"])
         if not r2.get("ok"):
-            msg = f"CalculiX [{r2.get('stage')}]: {r2.get('reason')}"
+            msg = f"Code_Aster [{r2.get('stage')}]: {r2.get('reason')}"
             if r2.get("design_related"):
                 return fail(msg, analysis_error=msg, cfd={"summary": cfd_s})
             raise RuntimeError(msg)
         fem = r2["result"]
         xfer = (fem.get("bc_check") or {}).get("cfd_load")
         if not xfer:
-            raise RuntimeError("the CalculiX service is an old version without CFD-load support: update analysis_service (pressure_load.py + app.py) and restart it")
+            raise RuntimeError("the Code_Aster solver service is an old version without CFD-load support: update analysis_service (pressure_load.py + app.py) and restart it")
 
     # ---- judgement
     checks, sf, cfd_ok, coupling = evaluate(cfd_s, fem, mat, criteria, L_mm)
@@ -379,7 +379,7 @@ def analyze(ctx, p):
             "".join(f"- {c['structural_zone']} <- {c['driver']} {c['fluid_zones']}\n" for c in zb["coupled"])
     return {**base,
             "refinement": {"passed_quality_gate": passed, "final_reasons": reasons, "mode": "cfd_fea"},
-            "analytical_fea": {"method": "cfd_coupled_calculix", "safety_factor": round(sf, 4),
+            "analytical_fea": {"method": "cfd_coupled_aster", "safety_factor": round(sf, 4),
                                "stress": {"von_mises_mpa": round(float(fem["vm_mpa"]), 4)}, "deflection_mm": round(float(fem["disp_mm"]), 5)},
             "combined": {"verdict": "pass" if passed else "fail", "solver": solver, "coupling_mode": mode, "assumptions": assumptions(solver, mode),
                          "checks": checks, "coupling": coupling, "fsi": fsi, "zones": zb, "hints": hint_list, "warnings": warnings,
@@ -441,7 +441,7 @@ def install(app, ctx):
             out["cfd_error"] = str(e)
         try:
             h = ctx["ccx_call"]("/health", timeout=30)
-            out["calculix"] = {"ok": h.get("ok"), "version": h.get("version"), "ccx": h.get("ccx")}
+            out["calculix"] = out["solver_service"] = {"ok": h.get("ok"), "version": h.get("version"), "solver": h.get("code_aster")}   # "calculix" = legacy key name
         except RuntimeError as e:
             out["calculix_error"] = str(e)
         out["ok"] = bool((out.get("cfd") or {}).get("ok") and (out.get("calculix") or {}).get("ok"))
