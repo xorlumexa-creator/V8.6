@@ -4,7 +4,7 @@
   GET  /selftest      known-answer check (laminar channel vs. analytic Poiseuille pressure drop)
   POST /solve         multipart: stl (millimetres, closed solid) + spec (JSON) -> forces, coefficients, surface loads
   GET  /fsi-status    whether the preCICE two-way coupling stack is installed
-  POST /fsi-run       experimental two-way FSI (OpenFOAM <-> CalculiX through preCICE)
+  POST /fsi-run       experimental two-way FSI (OpenFOAM <-> Code_Aster through preCICE)
 
 Same envelope as analysis_service:  {"ok": true, "result": ..., "timings": ...}  or
 {"ok": false, "stage": ..., "reason": ..., "design_related": bool}. Run: uvicorn app:app --port 8002
@@ -308,9 +308,9 @@ def fsi_status():
 @app.post("/fsi-run")
 def fsi_run(stl: UploadFile = File(...), step: UploadFile = File(...), spec: str = Form(...), solid: str = Form(...), fsi: str = Form("{}"),
             x_api_key: str = Header(default="")):
-    """Rigid CFD -> one-way CalculiX (gives the solid mesh and the rigid reference) -> two-way coupling through preCICE.
-    spec : flow spec as for /solve.   step: the same part as STEP (for CalculiX).
-    solid: {"solver_url", "api_key", "base_case" (CalculiX case WITHOUT loads: material, bbox_mm, faces.fixed, min_thickness_mm), "load_scale"}
+    """Rigid CFD -> one-way Code_Aster (gives the solid mesh and the rigid reference) -> two-way coupling through preCICE.
+    spec : flow spec as for /solve.   step: the same part as STEP (for Code_Aster).
+    solid: {"solver_url", "api_key", "base_case" (Code_Aster case WITHOUT loads: material, bbox_mm, faces.fixed, min_thickness_mm), "load_scale"}
     fsi  : {"max_iterations": 12, "tol_disp": 1e-3, "tol_force": 1e-2, "iterations_per_coupling": 60, "mapping": "rbf|nearest-neighbor", "timeout_s": 1500}"""
     _auth(x_api_key)
     st = FSI.status()
@@ -329,7 +329,7 @@ def fsi_run(stl: UploadFile = File(...), step: UploadFile = File(...), spec: str
     work = None
     t0 = time.time()
     try:
-        from fsi_solid import post_solve
+        from solver_client import post_solve
         spec_d["return_surface"], spec_d["n_procs"] = True, 1                 # the coupling continues serially from the rigid solution
         try:
             cfd, tm = run_cfd(stl_b, spec_d, keep=True)

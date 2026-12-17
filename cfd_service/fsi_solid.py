@@ -1,4 +1,4 @@
-"""preCICE participant 'Solid': CalculiX through the analysis service (static, linear).
+"""preCICE participant 'Solid': Code_Aster through the analysis service (static, linear).
 
 Per coupling iteration: read the nodal forces from preCICE -> one static solve with those forces -> write the displacement of every
 surface node back. Nodes are matched by position, so a re-meshed model still works.
@@ -8,27 +8,11 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
-import uuid
-
 import numpy as np
 import precice
 from scipy.spatial import cKDTree
 
-
-def post_solve(url, key, step_path, case, timeout):
-    b = uuid.uuid4().hex
-    parts = [f'--{b}\r\nContent-Disposition: form-data; name="case_file"; filename="case.json"\r\nContent-Type: application/json\r\n\r\n'.encode(), json.dumps(case).encode(), b"\r\n",
-             f'--{b}\r\nContent-Disposition: form-data; name="step"; filename="part.step"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode(),
-             open(step_path, "rb").read(), f"\r\n--{b}--\r\n".encode()]
-    req = urllib.request.Request(url.rstrip("/") + "/solve", data=b"".join(parts),
-                                 headers={"Content-Type": f"multipart/form-data; boundary={b}", "X-API-KEY": key or ""})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"solver service HTTP {e.code}: {e.read().decode(errors='ignore')[:300]}")
+from solver_client import post_solve
 
 
 def main(cfg_path):

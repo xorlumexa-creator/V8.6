@@ -1,4 +1,4 @@
-"""Two-way fluid-structure coupling through preCICE: OpenFOAM (fluid) <-> CalculiX (solid).
+"""Two-way fluid-structure coupling through preCICE: OpenFOAM (fluid) <-> Code_Aster (solid).
 
 No compiled adapters: both sides are small Python participants (fsi_fluid.py, fsi_solid.py) that use the preCICE Python bindings,
 so mapping, the implicit coupling loop, IQN-ILS acceleration and the convergence tests are the real preCICE ones.
@@ -19,19 +19,31 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def participant_python():
+    """Python that runs the preCICE participants. PRECICE_PYTHON points at the conda env that holds pyprecice (pip cannot build it
+    on stock Ubuntu 24.04: libprecice3 is not in the archive); default is the interpreter running this service."""
+    return os.environ.get("PRECICE_PYTHON") or sys.executable
+
+
 def status():
+    py = participant_python()
+    s = {"libprecice": False, "pyprecice": False, "precice_version": None, "python": py, "config_validator": False}
     try:
-        out = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
-        lib = "libprecice" in out
-    except OSError:
-        lib = False
-    try:
-        import precice
-        py, ver = True, getattr(precice, "__version__", "?")
-    except Exception:
-        py, ver = False, None
-    s = {"libprecice": lib, "pyprecice": py, "precice_version": ver, "config_validator": bool(shutil.which("precice-config-validate"))}
-    s["missing"] = [k for k in ("libprecice", "pyprecice") if not s[k]]
+        out = subprocess.run([py, "-c", "import precice,importlib.metadata as m;print(m.version('pyprecice'))"], capture_output=True, text=True, timeout=60)
+        if out.returncode == 0:
+            s["pyprecice"], s["precice_version"] = True, out.stdout.strip() or "?"
+            s["libprecice"] = True                      # the bindings import libprecice at load time
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not s["libprecice"]:
+        try:
+            s["libprecice"] = "libprecice" in subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
+        except OSError:
+            pass
+    s["config_validator"] = bool(shutil.which("precice-config-validate") or os.path.exists(os.path.join(os.path.dirname(py), "precice-config-validate")))
+    s["fluid_participant"] = os.path.exists(os.path.join(HERE, "fsi_fluid.py"))
+    s["solid_participant"] = os.path.exists(os.path.join(HERE, "fsi_solid.py"))
+    s["missing"] = [k for k in ("libprecice", "pyprecice", "fluid_participant", "solid_participant") if not s[k]]
     s["ready"] = not s["missing"]
     s["mode"] = "python participants (no compiled adapters)"
     return s
@@ -114,7 +126,7 @@ def run_fsi(case_dir, info, solid, work_dir, bashrc, max_iterations=12, tol_disp
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     procs = {}
     for name, script in (("solid", "fsi_solid.py"), ("fluid", "fsi_fluid.py")):        # acceptor (solid) first
-        procs[name] = subprocess.Popen([sys.executable, os.path.join(HERE, script), os.path.join(work_dir, f"{name}.json")], cwd=work_dir, env=env,
+        procs[name] = subprocess.Popen([participant_python(), os.path.join(HERE, script), os.path.join(work_dir, f"{name}.json")], cwd=work_dir, env=env,
                                        stdout=open(os.path.join(work_dir, f"log.precice_{name}"), "w"), stderr=subprocess.STDOUT, start_new_session=True)
         time.sleep(1.0)
     t0, err = time.time(), None
