@@ -1,16 +1,27 @@
 name: lumexa-backend
 
 # Runs the whole Lumexa compute stack inside one GitHub Actions runner:
-#   CalculiX solver service (analysis_service, :8000)   CFD service (cfd_service, :8002) with OpenFOAM + SU2 + preCICE coupling   FastAPI backend (main.py, :8001)
+#   Code_Aster solver service (analysis_service, :8000)   CFD service (cfd_service, :8002) with OpenFOAM + SU2 + preCICE coupling   FastAPI backend (main.py, :8001)
 # and exposes the backend through a Cloudflare quick tunnel. The URL is registered in Supabase (public.lumexa_register_backend),
 # where the app and the pg_cron job runner (lumexa_runner.tick) look it up. The stack must pass its known-answer self-tests
 # BEFORE the URL is registered. A run lasts ~5h40m, then starts its own replacement.
 #
-# Repo layout expected at the root: main.py, requirements.txt, test_plan.py, analysis_service/ (with pressure_load.py and the
-# CFD-aware app.py), cfd_service/, cfd_refine.py, zones.py, design_region.py, design_chat.py, apply_hook.py.
+# READ THIS BEFORE RELYING ON IT: GitHub's Actions terms limit Actions to producing, testing, deploying and publishing the software in the
+# repository, and prohibit using it as a general-purpose server. A job that serves live traffic through a tunnel for hours is outside what the
+# terms are written for; GitHub can throttle or suspend such use. Public repositories get the larger 4-vCPU / 16-GB runner for free, but
+# nothing here is a guaranteed service. Use it for development and demos, keep tests.yml as the real CI, and keep a Docker/VM fallback
+# (analysis_service/Dockerfile) for anything you depend on.
+#
+# Repo layout expected at the root: main.py + the backend modules, loge/ and coupling/, requirements.txt, analysis_service/ (Code_Aster service,
+# environment.yml), cfd_service/, environment-coupling.yml, tests/. The backend runs as: uvicorn main:app
 
 on:
   workflow_dispatch:
+    inputs:
+      stream_logs:
+        description: "Print the solver / CFD / backend logs live in this run (PUBLIC repo: anyone can then read them)"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 */6 * * *"   # safety net if the self-restart ever fails
 
@@ -20,7 +31,7 @@ permissions:
 
 jobs:
   serve:
-    runs-on: ubuntu-24.04          # pinned: the OpenFOAM v1912 package and CalculiX 2.21 come from this release's archive
+    runs-on: ubuntu-24.04          # pinned: the OpenFOAM v1912 package comes from this release's archive
     timeout-minutes: 355
     env:
       # --- backend (main.py) ---
@@ -37,10 +48,18 @@ jobs:
       OMP_NUM_THREADS: "2"
       OPENBLAS_NUM_THREADS: "2"
       PYTHONUNBUFFERED: "1"
-      # --- CalculiX wiring: the Supabase tick() only submits classic jobs when GET /ccx-health answers 200 ---
-      FEA_SOLVER: ${{ vars.FEA_SOLVER || 'calculix' }}
+      # --- solver wiring (the CCX_* names are the old CalculiX-era names; they now point at the Code_Aster service) ---
+      # the Supabase tick() only submits classic jobs when GET /ccx-health answers 200
+      FEA_SOLVER: ${{ vars.FEA_SOLVER || 'aster' }}
+      # --- MCP connector (POST/GET /mcp on the same public URL): bearer token required; without the secret the endpoint is simply not mounted ---
+      MCP_API_KEY: ${{ secrets.MCP_API_KEY }}
       CCX_SERVICE_URL: http://127.0.0.1:8000
       CCX_API_KEY: ${{ secrets.CCX_API_KEY }}
+      # public repo runner = 4 vCPU / 16 GB: Code_Aster 2 threads + OpenFOAM 2 processes can run side by side
+      ASTER_THREADS: ${{ vars.ASTER_THREADS || '2' }}
+      ASTER_MEMORY_MB: "5000"
+      MAX_NODES: "40000"
+      MAX_CONCURRENT_JOBS: ${{ vars.MAX_CONCURRENT_JOBS || '2' }}
       # --- CFD wiring: CFD jobs are submitted only when GET /cfd-health answers 200 ---
       CFD_SERVICE_URL: http://127.0.0.1:8002
       CFD_API_KEY: ${{ secrets.CFD_API_KEY }}
@@ -56,16 +75,32 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: System packages (CalculiX, OpenFOAM, MPI, GL libraries)
+      - name: System packages (OpenFOAM, MPI, GL libraries)
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            calculix-ccx openfoam openmpi-bin libprecice3 pkg-config build-essential python3-dev \
+            openfoam openmpi-bin pkg-config build-essential python3-dev \
             libgl1 libglu1-mesa libxrender1 libxext6 libsm6 libice6 libx11-6 libxi6 \
             libxrandr2 libxfixes3 libxcursor1 libxinerama1 libfontconfig1 libxft2 \
             libxt6 libxkbcommon0 libdbus-1-3 libxcb1 libgomp1 libegl1 libosmesa6
-          ccx -v 2>&1 | head -3 || true
           test -f /usr/share/openfoam/etc/bashrc && echo "OpenFOAM env file found"
+
+      # Code_Aster and gmsh (+ the solver web service) live in one conda env; preCICE + PyChrono in another (they cannot share one).
+      - name: Code_Aster environment (conda-forge, cached)
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: analysis_service/environment.yml
+          environment-name: lumexa-aster
+          cache-environment: true
+          cache-downloads: true
+          post-cleanup: none
+
+      - name: preCICE + PyChrono environment (conda-forge)
+        shell: bash -el {0}
+        run: |
+          micromamba create -y -n lumexa-coupling -f environment-coupling.yml
+          echo "PRECICE_PYTHON=$(micromamba run -n lumexa-coupling python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+          micromamba run -n lumexa-coupling python -c "import precice, pychrono; print('pyprecice + pychrono import ok')"
 
       - name: Prepare SU2 directory
         run: sudo mkdir -p /opt/su2 && sudo chown "$USER" /opt/su2
@@ -86,36 +121,34 @@ jobs:
           chmod +x /opt/su2/bin/SU2_* 2>/dev/null || true
           ls /opt/su2/bin/SU2_CFD
 
-      - name: Python dependencies (backend, solver and CFD service use separate envs)
+      # Elmer FEM is OPTIONAL and gated: it is only used if its known-answer self-test passes on this runner.
+      - name: Elmer FEM (optional, Ubuntu PPA)
+        continue-on-error: true
         run: |
-          pip install -r requirements.txt scipy
-          python -m venv "$HOME/venv-ccx"
-          "$HOME/venv-ccx/bin/pip" install -r analysis_service/requirements.txt
+          sudo add-apt-repository -y ppa:elmer-csc-ubuntu/elmer-csc-ppa
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends elmerfem-csc
+          ElmerSolver --version 2>&1 | head -3 || true
+
+      - name: Python dependencies (backend and CFD service)
+        run: |
+          pip install -r requirements.txt scipy pytest httpx
           pip install -r cfd_service/requirements.txt
 
-      - name: pyprecice (two-way coupling; optional)
-        continue-on-error: true      # if this fails only /fsi-run answers 501; everything else keeps working
-        run: |
-          # built from source against the headers of the apt libprecice3; the version must match the library
-          pip install "pyprecice==$(pkg-config --modversion libprecice)"
-          python -c "import precice; print('pyprecice', precice.__version__)"
-
-      - name: Enable the CFD endpoints in main.py (idempotent)
+      - name: Enable the optional endpoint blocks in main.py (CFD, design chat, organic geometry, macro verification; idempotent)
         run: python apply_hook.py main.py
 
-      - name: Start CalculiX solver service (8000)
+      - name: Start Code_Aster solver service (8000)
         working-directory: analysis_service
-        env:
-          CCX_THREADS: "4"
-          MAX_NODES: "30000"
-          FEM_STRAIGHT_MIDSIDE: "1"
+        shell: bash -el {0}
         run: |
-          nohup "$HOME/venv-ccx/bin/uvicorn" app:app --host 127.0.0.1 --port 8000 > "$GITHUB_WORKSPACE/solver.log" 2>&1 &
-          for i in $(seq 1 40); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/health)" = 200 ] && echo "solver up" && exit 0
+          nohup micromamba run -n lumexa-aster python -m uvicorn app:app --host 127.0.0.1 --port 8000 > "$GITHUB_WORKSPACE/solver.log" 2>&1 &
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/health)" = 200 ] && echo "solver up" && break
             sleep 3
           done
-          echo "solver did not start"; tail -50 "$GITHUB_WORKSPACE/solver.log"; exit 1
+          curl -s localhost:8000/health | python -c "import sys,json; d=json.load(sys.stdin); print('code_aster', d.get('code_aster'), '| gmsh', d.get('gmsh'), '| ok', d.get('ok'), '| threads', d.get('threads'))"
+          curl -s localhost:8000/health | python -c "import sys,json; sys.exit(0 if json.load(sys.stdin).get('ok') else 1)" || { echo "solver not usable"; tail -50 "$GITHUB_WORKSPACE/solver.log"; exit 1; }
 
       - name: Start CFD service (8002)
         working-directory: cfd_service
@@ -137,6 +170,11 @@ jobs:
           done
           [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8001/)" = 200 ] || { echo "backend did not start"; tail -50 backend.log; exit 1; }
           grep -i "CFD endpoints not loaded" backend.log && { echo "CFD module failed to load"; exit 1; } || true
+          grep -i "organic geometry endpoints not loaded" backend.log && { echo "organic geometry module failed to load"; exit 1; } || true
+          grep -i "macro verification endpoints not loaded" backend.log && { echo "macro verification module failed to load"; exit 1; } || true
+          grep -i "coupling endpoints not loaded" backend.log && { echo "coupling module failed to load"; exit 1; } || true
+          grep -i "MCP server not loaded" backend.log && { echo "MCP module failed to load"; exit 1; } || true
+          grep -i "MCP server disabled" backend.log && echo "::warning::MCP_API_KEY secret is not set - the Claude connector endpoint /mcp is OFF" || true
           # the exact checks the Supabase job runner makes before it submits a job
           for path in ccx-health cfd-health; do
             code=$(curl -s -o health.json -w '%{http_code}' localhost:8001/$path)
@@ -146,13 +184,32 @@ jobs:
 
       - name: Known-answer self-tests (the URL is registered only if all pass)
         run: |
-          check() { python -c "import sys,json; d=json.load(sys.stdin); print('$1:', {k: d.get(k) for k in ('ok','ratio','pressure_drop_ratio','wall_shear_ratio','load_transfer','cp_max','cp_min')}); sys.exit(0 if d.get('ok') else 1)"; }
-          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest          | check "CalculiX cantilever vs beam theory"
+          check() { python -c "import sys,json; d=json.load(sys.stdin); print('$1:', {k: d.get(k) for k in ('ok','ratio','theory_buckling_factor','load_scaling_ok','pressure_drop_ratio','wall_shear_ratio','load_transfer','cp_max','cp_min','verdict','statuses')}); sys.exit(0 if d.get('ok') else 1)"; }
+          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest          | check "Code_Aster cantilever vs beam theory"
+          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest-buckling | check "Code_Aster buckling vs Euler"
+          curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest-thermal  | check "Code_Aster thermal + thermal stress vs closed form"
           curl -s -m 300 -H "x-api-key: $CCX_API_KEY" localhost:8000/selftest-cfd-load | check "CFD-load transfer vs beam theory"
           curl -s -m 300 -H "x-api-key: $CFD_API_KEY" localhost:8002/selftest          | check "OpenFOAM channel vs Poiseuille"
           curl -s -m 900 -H "x-api-key: $CFD_API_KEY" localhost:8002/su2-selftest      | check "SU2 sphere vs potential flow"
           curl -s -m 180 localhost:8001/design-chat-selftest                           | check "Design chat: an edit in a drawn region stays local"
+          curl -s -m 300 localhost:8001/organic-selftest                               | check "Organic engine: sized to the target, built, edited locally"
+          curl -s -m 900 localhost:8001/verify-macro-selftest                          | check "Macro part: every micro part solver-tested and rolled up"
+          curl -s -m 900 "localhost:8001/coupling-selftest?quick=0"                    | check "Coupling layer: mapping, schemes, preCICE, PyChrono, Code_Aster (Elmer is experimental, never gates)"
           curl -s -m 30 localhost:8002/fsi-status | python -c "import sys,json; d=json.load(sys.stdin); print('two-way coupling (preCICE), optional:', 'ready' if d.get('ready') else 'NOT available - /fsi-run will answer 501 (missing: ' + str(d.get('missing')) + ')')"
+
+      - name: Coupling layer against the real solvers (preCICE, PyChrono, Code_Aster)
+        shell: bash -el {0}
+        run: |
+          export ASTER_BIN="$(micromamba run -n lumexa-aster which run_aster)"
+          python -m pytest tests/test_coupling.py tests/test_aster_engine.py tests/test_macro_verify.py tests/test_mcp_server.py -q
+        env:
+          LUMEXA_BACKEND_URL: http://127.0.0.1:8001     # enables the end-to-end tests against the running stack (the MCP one also needs the MCP_API_KEY secret)
+
+      - name: Elmer known-answer self-test (experimental - never blocks, never gates registration)
+        continue-on-error: true
+        shell: bash -el {0}
+        run: |
+          micromamba run -n lumexa-aster env PYTHONPATH=. python -c "import json; from coupling.adapters import elmer; print(json.dumps(elmer.selftest(), indent=1))"
 
       - name: Start tunnel and register URL in Supabase
         env:
@@ -181,7 +238,23 @@ jobs:
       - name: Keep alive, then start the next run
         env:
           GH_TOKEN: ${{ github.token }}
+          # Live service logs are OFF by default: in a public repository every line would be readable by anyone.
+          # Turn on for one run: Actions -> lumexa-backend -> Run workflow -> tick "stream_logs".
+          # Turn on for every run: Settings -> Secrets and variables -> Actions -> Variables -> STREAM_LOGS = true.
+          STREAM_LOGS: ${{ inputs.stream_logs == true || vars.STREAM_LOGS == 'true' }}
         run: |
-          sleep 20400   # 5h40m
-          gh workflow run backend.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          if [ "$STREAM_LOGS" = "true" ]; then
+            echo "::warning::stream_logs is ON: the service logs below are visible to anyone if this repository is public"
+            for f in backend.log solver.log cfd.log; do
+              ( tail -n 50 -F "$GITHUB_WORKSPACE/$f" 2>/dev/null | grep --line-buffered -v -E 'GET /(health)? HTTP/1\.[01]" 200' | sed -u "s/^/[$f] /" ) &
+            done
+          fi
+          # A one-line health report every 5 minutes (no user data, so it is always on). A DOWN here means that service has died.
+          end=$((SECONDS + 20400))   # 5h40m
+          while [ "$SECONDS" -lt "$end" ]; do
+            sleep 300
+            code() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$1" || true; }
+            echo "$(date -u +%H:%M:%S)Z heartbeat: backend=$(code localhost:8001/) solver=$(code localhost:8000/health) cfd=$(code localhost:8002/health) tunnel=$(pgrep -x cloudflared >/dev/null && echo up || echo DOWN) errors_in_backend_log=$(grep -c -i -E 'traceback|error' backend.log || true)"
+          done
+          gh workflow run backend.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f stream_logs="$STREAM_LOGS"
           sleep 600     # overlap so the new run can register its URL first

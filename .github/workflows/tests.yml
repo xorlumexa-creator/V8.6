@@ -1,0 +1,69 @@
+# Unit and known-answer tests for the backend - fast, no solvers. The long-running serving job lives in backend.yml.
+name: tests
+
+on:
+  push:
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_PROVIDER: nvidia
+      NVIDIA_API_KEY: test-key-not-used
+      KB_ENABLED: "0"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: GL libraries for the CAD kernel (same set as backend.yml)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libgl1 libglu1-mesa libxrender1 libxext6 libsm6 libice6 libx11-6 libxi6 libxrandr2 libxfixes3 \
+            libxcursor1 libxinerama1 libfontconfig1 libxft2 libxt6 libxkbcommon0 libdbus-1-3 libxcb1 libgomp1 libegl1 libosmesa6
+
+      - name: Python dependencies
+        run: pip install -r requirements.txt pytest httpx
+
+      - name: Tests (the whole suite, including the organic engine and the HTTP flows)
+        run: python -m pytest tests -q
+
+  edge-function:
+    # The OAuth front door of the Claude connector (supabase/functions/lumexa-mcp): type-check + the 10 handler tests (no network, no Supabase).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is the Edge Function source in this repository?
+        id: has
+        run: |
+          if [ -f supabase/functions/lumexa-mcp/handler.ts ]; then echo "present=true" >> "$GITHUB_OUTPUT"
+          else echo "present=false" >> "$GITHUB_OUTPUT"; echo "supabase/functions/lumexa-mcp is not in this repository - skipping these checks"; fi
+
+      - uses: denoland/setup-deno@v2
+        if: steps.has.outputs.present == 'true'
+        with:
+          deno-version: "2.x"
+
+      - name: Type-check
+        if: steps.has.outputs.present == 'true'
+        working-directory: supabase/functions/lumexa-mcp
+        run: deno check handler.ts index.ts handler_test.ts
+
+      - name: Tests
+        if: steps.has.outputs.present == 'true'
+        working-directory: supabase/functions/lumexa-mcp
+        run: deno test --allow-env --allow-net=127.0.0.1,localhost handler_test.ts
