@@ -1,0 +1,9 @@
+# CFD service (cfd_service/app.py): OpenFOAM and SU2 are system installs, not pip packages.
+# The preCICE Python bindings are NOT listed here on purpose: pip has to compile them against libprecice (headers), which stock
+# Ubuntu 24.04 does not ship. They come from conda-forge (see ../environment-coupling.yml); point PRECICE_PYTHON at that env's python.
+fastapi
+uvicorn
+python-multipart
+numpy
+scipy
+gmsh
