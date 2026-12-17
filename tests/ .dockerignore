@@ -1,7 +1,0 @@
-.git
-__pycache__/
-*.pyc
-tests/
-.env
-*.env
-lumexa.env.example
