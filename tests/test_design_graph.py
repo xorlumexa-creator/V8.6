@@ -167,7 +167,7 @@ def test_memory_stays_small_on_the_tight_profile():
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
     print(f"     (52k-triangle skin on the tight profile: peak {peak / 1e6:.0f} MB, {time.time() - t0:.1f} s here)")
-    assert peak < 100e6, f"peak {peak / 1e6:.0f} MB is too much for a 4 GB tablet running CalculiX next to it"
+    assert peak < 100e6, f"peak {peak / 1e6:.0f} MB is too much for a 4 GB tablet running Code_Aster next to it"
 
 
 if __name__ == "__main__":
