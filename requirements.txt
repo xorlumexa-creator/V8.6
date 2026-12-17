@@ -10,6 +10,13 @@ ezdxf
 # CAD kernel (replaces cadquery — remove cadquery from this file)
 build123d>=0.10,<0.12
 
+# Organic geometry engine (loge/): skeleton -> signed-distance field -> marching cubes -> manifold solid.
+# lxml is only needed by trimesh's 3MF export (options {"threemf": true}).
+manifold3d>=4.0
+scikit-image
+networkx
+lxml
+
 # SimScale cloud FEA. The SDK is installed from GitHub's source archive (no git needed
 # in the image, and far smaller/faster than a full git clone). To pin a version, replace
 # "master" with a tag from https://github.com/SimScaleGmbH/simscale-python-sdk/releases
@@ -22,3 +29,7 @@ h5py
 # PyVista/VTK: optional, imported lazily and OFF unless USE_PYVISTA=1 (see README). Installing it only
 # costs disk/build time; it costs RAM only when you switch the feature on.
 pyvista
+
+# MCP server for the Claude connector (mcp_server.py, mounted at /mcp; needs MCP_API_KEY). Optional: without it the backend simply has no /mcp.
+mcp>=1.23,<2
+httpx
